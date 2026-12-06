@@ -5,8 +5,8 @@ SendMode Input
 
 ; ===== CONFIG =====
 numPresses := 4        ; presses per cycle
-minGap     := 750      ; ms, minimum random gap between presses
-maxGap     := 1250     ; ms, maximum random gap between presses
+minGap     := 1000      ; ms, minimum random gap between presses
+maxGap     := 1500     ; ms, maximum random gap between presses
 holdTime   := 50       ; ms, how long Space is held down
 endSecond  := 58       ; sequence must be finished by this many seconds after cycle start
 cycleLen   := 59       ; seconds per cycle
