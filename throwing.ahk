@@ -25,7 +25,6 @@ padFX      := 0.551     ; top-left of the sampled block, fraction of client area
 padFY      := 0.880
 jumpNeeded := 0.6       ; score must rise this much above the baseline
 xpTimeout  := 1000      ; ms after last press to keep looking for the paw
-postDelay  := 500       ; ms after the last press before the extra look starts
 
 ; number box, relative to the pad block's top-left pixel (fractions of client area)
 numOffFX := 0.047
@@ -33,7 +32,7 @@ numOffFY := -0.0132
 numFW    := 0.029
 numFH    := 0.024
 
-ocrDebug := false       ; true = write ocr_debug.txt and ocr_capture.png
+ocrDebug := false        ; true = write ocr_debug.txt and ocr_capture.png
 ocrLog   := A_ScriptDir "\ocr_debug.txt"
 ; ==================
 
@@ -45,6 +44,7 @@ pawFound  := false
 cycleXP   := ""
 pawBitmap := 0
 baseScore := 0
+maxScore := 0
 
 pToken := Gdip_Startup()
 if (!pToken)
@@ -102,6 +102,10 @@ RunCycle:
         cycleXP   := ""
         pawBitmap := 0
         baseScore := PadScore()
+        if (ocrDebug)
+            t := A_TickCount
+            s := PadScore()
+            FileAppend, % A_Hour ":" A_Min ":" A_Sec " | scan ms: " (A_TickCount - t) "`n", %ocrLog%
 
         ; ---- presses, watching for the paw between them ----
         Loop, %numPresses%
@@ -138,11 +142,10 @@ RunCycle:
         if (!running)
             break
 
-        ; ---- paw not seen yet: wait, then keep looking up to xpTimeout ----
+        ; ---- paw not seen yet: keep looking up to xpTimeout after the last press ----
         if (!pawFound)
         {
             ToolTip, Looking for paw`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
-            WaitWatch(A_TickCount + postDelay)
             endLook := A_TickCount + xpTimeout
             while (running && !pawFound && A_TickCount < endLook)
                 WaitWatch(A_TickCount + 100)
@@ -196,19 +199,21 @@ StopAll() {
 ; Wait until endTick while checking for the paw. Grabs the number area the first
 ; time the paw shows up and returns right away (the caller does the OCR).
 WaitWatch(endTick) {
-    global running, pawFound, pawBitmap, ocrLog, ocrDebug, baseScore, jumpNeeded
+    global running, pawFound, pawBitmap, ocrLog, ocrDebug, baseScore, jumpNeeded, maxScore
     while (running && A_TickCount < endTick)
     {
         if (!pawFound)
         {
             score := PadScore()
-            if (score >= baseScore + jumpNeeded)
+            if (score > maxScore)
+                maxScore := score
+            if (score >= baseScore + jumpNeeded || score >= 0.6)
             {
                 PadPos(px, py)
                 pawBitmap := CaptureXP(px, py)
                 pawFound := true
                 if (ocrDebug)
-                    FileAppend, % A_Hour ":" A_Min ":" A_Sec " | paw found at " px "," py " | base=" baseScore " score=" score "`n", %ocrLog%
+                    FileAppend, % A_Hour ":" A_Min ":" A_Sec " | paw found at " px "," py " | base=" baseScore " score=" score " max=" maxScore "`n", %ocrLog%
                 return
             }
         }
@@ -262,17 +267,21 @@ PadScore() {
     global padColor, padVar, padW, padH
     if !PadPos(x, y)
         return 0
+    pBmp := Gdip_BitmapFromScreen(x "|" y "|" padW "|" padH)
+    if (!pBmp)
+        return 0
     hits := 0
     Loop, %padH%
     {
-        yy := y + A_Index - 1
+        yy := A_Index - 1
         Loop, %padW%
         {
-            PixelGetColor, c, % x + A_Index - 1, %yy%, RGB
+            c := Gdip_GetPixel(pBmp, A_Index - 1, yy) & 0xFFFFFF
             if ColorNear(c, padColor, padVar)
                 hits++
         }
     }
+    Gdip_DisposeImage(pBmp)
     return hits / (padW * padH)
 }
 
@@ -332,13 +341,14 @@ ReadXPFromBitmap(pBitmap) {
     if (ocrDebug)
         FileAppend, % A_Hour ":" A_Min ":" A_Sec " | " numW "x" numH " | raw [" text "]`n", %ocrLog%
 
-    text := RegExReplace(text, "[OoUuQD]", "0")
-    text := RegExReplace(text, "[lI|!\]\[]", "1")
-    text := RegExReplace(text, "[Zz]", "2")
-    text := RegExReplace(text, "[/\\]", "7")        ; 7 read as slash
-    text := RegExReplace(text, "[Ss]", "5")
-    text := RegExReplace(text, "[Bb]", "8")
-    text := RegExReplace(text, "[^0-9]")
+    ; slash handling: extra character (05/70) vs. a 7 misread as slash (05/0)
+    plain := RegExReplace(text, "[/\\]")          ; slash removed
+    plain := CleanDigits(plain)
+    if (StrLen(plain) >= 4)
+        text := plain                              ; 05/70 -> 0570
+    else
+        text := CleanDigits(RegExReplace(text, "[/\\]", "7"))   ; 05/2 -> 0572
+
     if (StrLen(text) >= 4)
         return SubStr(text, -3) + 0      ; last 4 digits
     if (ocrDebug)
@@ -346,6 +356,15 @@ ReadXPFromBitmap(pBitmap) {
     return ""
 }
 
+; lookalike letters -> digits, then keep digits only
+CleanDigits(t) {
+    t := RegExReplace(t, "[OoUuQD]", "0")
+    t := RegExReplace(t, "[lI|!\]\[]", "1")
+    t := RegExReplace(t, "[Zz]", "2")
+    t := RegExReplace(t, "[Ss]", "5")
+    t := RegExReplace(t, "[Bb]", "8")
+    return RegExReplace(t, "[^0-9]")
+}
 
 ; ===================== LABELS =====================
 ClearTip:
