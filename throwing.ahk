@@ -2,44 +2,83 @@
 #Persistent
 #SingleInstance Force
 SendMode Input
+CoordMode, Pixel, Screen
+CoordMode, Mouse, Screen
+CoordMode, ToolTip, Screen
+DllCall("SetThreadDpiAwarenessContext", "ptr", -3, "ptr")
 
 ; ===== CONFIG =====
-numPresses := 4        ; presses per cycle
-minGap     := 1000      ; ms, minimum random gap between presses
-maxGap     := 1500     ; ms, maximum random gap between presses
-holdTime   := 50       ; ms, how long Space is held down
-endSecond  := 58       ; sequence must be finished by this many seconds after cycle start
-cycleLen   := 59       ; seconds per cycle
+numPresses := 4
+minGap     := 750       ; ms
+maxGap     := 1250      ; ms
+holdTime   := 50        ; ms Space is held
+endSecond  := 58        ; presses done by this second of the cycle
+cycleLen   := 59        ; seconds per cycle
+minXP      := 75        ; stop if XP is not greater than this
+
+; paw pad detection (change-based, so the color can match the UI)
+padColor   := 0xF7F2B7
+padVar     := 50
+padW       := 13        ; sampled block, kept inside the 17x7 pad
+padH       := 5
+padFX      := 0.551     ; top-left of the sampled block, fraction of client area
+padFY      := 0.880
+jumpNeeded := 0.6       ; score must rise this much above the baseline
+xpTimeout  := 1000      ; ms after last press to keep looking for the paw
+postDelay  := 500       ; ms after the last press before the extra look starts
+
+; number box, relative to the pad block's top-left pixel (fractions of client area)
+numOffFX := 0.047
+numOffFY := -0.0132
+numFW    := 0.029
+numFH    := 0.024
+
+ocrDebug := false       ; true = write ocr_debug.txt and ocr_capture.png
+ocrLog   := A_ScriptDir "\ocr_debug.txt"
 ; ==================
 
-running := false
-presses := 0
-cycles := 0
+running   := false
+presses   := 0
+cycles    := 0
+lastXP    := "n/a"
+pawFound  := false
+cycleXP   := ""
+pawBitmap := 0
+baseScore := 0
 
-; Relaunched by F5 with "go": start right away with freshly loaded config
-if (A_Args[1] = "go")
+pToken := Gdip_Startup()
+if (!pToken)
+{
+    MsgBox, GDI+ failed to start
+    ExitApp
+}
+OnExit, GdipExit
+
+; F5 relaunches the script with "go" so the edited config gets re-read
+arg1 = %1%
+if (arg1 = "go")
 {
     running := true
     SetTimer, RunCycle, -1
 }
-return
+return   ; ===== end of auto-execute section =====
 
+
+; ===================== HOTKEYS =====================
 F5::
     if (running)
         return
-    ; Relaunch so the saved .ahk is re-read, then auto-start
-    Run, "%A_AhkPath%" "%A_ScriptFullPath%" go
+    Run, "%A_AhkPath%" /restart "%A_ScriptFullPath%" go
     ExitApp
 return
 
 F6::
-    running := false
-    SetTimer, RunCycle, Off
-    ToolTip
+    StopAll()
 return
 
+
+; ===================== MAIN LOOP =====================
 RunCycle:
-    ; Worst case: every gap is maxGap, plus the hold on the last press
     worstCase := (numPresses - 1) * maxGap + holdTime
     startOffset := endSecond * 1000 - worstCase
     scriptStart := A_TickCount
@@ -49,43 +88,273 @@ RunCycle:
     {
         target := scriptStart + (cycle * cycleLen * 1000) + startOffset
 
-        ; Wait until the start time for this cycle, with a countdown
+        ; ---- countdown ----
         while (running && A_TickCount < target)
         {
             remaining := Round((target - A_TickCount) / 1000)
-            ToolTip, Next cycle in %remaining%s`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%, 10, 10
+            ToolTip, Next cycle in %remaining%s`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
             Sleep, 50
         }
         if (!running)
             break
 
+        pawFound  := false
+        cycleXP   := ""
+        pawBitmap := 0
+        baseScore := PadScore()
+
+        ; ---- presses, watching for the paw between them ----
         Loop, %numPresses%
         {
             if (!running)
                 break
-
             Send, {Space down}
             Sleep, %holdTime%
             Send, {Space up}
             presses++
-            ToolTip, Pressing now...`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%, 10, 10
+            ToolTip, Pressing now`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
 
             if (A_Index < numPresses)
             {
-                Random, delay, %minGap%, %maxGap%
-                endWait := A_TickCount + delay
-                while (running && A_TickCount < endWait)
-                    Sleep, 10
+                ; random gap for THIS press, measured from the key release
+                Random, gap, %minGap%, %maxGap%
+                nextPressTick := A_TickCount + gap
+
+                ; watch for the paw until the gap is over (stops early if found)
+                WaitWatch(nextPressTick)
+
+                ; paw found in this gap: read it now and skip the remaining presses
+                if (running && pawFound)
+                {
+                    ToolTip, Paw found - reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
+                    cycleXP := ReadXPFromBitmap(pawBitmap)
+                    pawBitmap := 0
+                    break
+                }
+
+                WaitUntil(nextPressTick)
             }
         }
+        if (!running)
+            break
 
-        if (running)
+        ; ---- paw not seen yet: wait, then keep looking up to xpTimeout ----
+        if (!pawFound)
         {
-            cycles++
-            presses := 0
+            ToolTip, Looking for paw`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
+            WaitWatch(A_TickCount + postDelay)
+            endLook := A_TickCount + xpTimeout
+            while (running && !pawFound && A_TickCount < endLook)
+                WaitWatch(A_TickCount + 100)
         }
+        if (!running)
+            break
+
+        if (!pawFound)
+        {
+            if (ocrDebug)
+                FileAppend, % A_Hour ":" A_Min ":" A_Sec " | paw NOT found, base=" baseScore " last=" PadScore() "`n", %ocrLog%
+            StopAll()
+            ToolTip, Stopped - paw not found this cycle, 10, 10
+            SetTimer, ClearTip, -4000
+            return
+        }
+
+        ; ---- paw found after the last press: OCR here ----
+        if (pawBitmap)
+        {
+            ToolTip, Reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
+            cycleXP := ReadXPFromBitmap(pawBitmap)
+            pawBitmap := 0
+        }
+
+        if (!CheckXP(cycleXP))
+            return
+
+        ; ---- cycle done ----
+        cycles++
+        presses := 0
         cycle++
     }
     running := false
     ToolTip
 return
+
+
+; ===================== FUNCTIONS =====================
+StopAll() {
+    global running, pawBitmap
+    running := false
+    SetTimer, RunCycle, Off
+    if (pawBitmap) {
+        Gdip_DisposeImage(pawBitmap)
+        pawBitmap := 0
+    }
+    ToolTip
+}
+
+; Wait until endTick while checking for the paw. Grabs the number area the first
+; time the paw shows up and returns right away (the caller does the OCR).
+WaitWatch(endTick) {
+    global running, pawFound, pawBitmap, ocrLog, ocrDebug, baseScore, jumpNeeded
+    while (running && A_TickCount < endTick)
+    {
+        if (!pawFound)
+        {
+            score := PadScore()
+            if (score >= baseScore + jumpNeeded)
+            {
+                PadPos(px, py)
+                pawBitmap := CaptureXP(px, py)
+                pawFound := true
+                if (ocrDebug)
+                    FileAppend, % A_Hour ":" A_Min ":" A_Sec " | paw found at " px "," py " | base=" baseScore " score=" score "`n", %ocrLog%
+                return
+            }
+        }
+        Sleep, 30
+    }
+}
+
+; Wait until targetTick. Returns immediately if it has already passed.
+WaitUntil(targetTick) {
+    global running
+    while (running && A_TickCount < targetTick)
+        Sleep, 10
+}
+
+; Saves the reading and stops if it's unreadable or too low
+CheckXP(xp) {
+    global minXP, lastXP
+    lastXP := (xp = "") ? "unreadable" : xp
+    if (xp = "" || xp <= minXP)
+    {
+        StopAll()
+        ToolTip, Stopped - paw XP = %lastXP% (need > %minXP%), 10, 10
+        SetTimer, ClearTip, -4000
+        return false
+    }
+    return true
+}
+
+GetClient(ByRef cx, ByRef cy, ByRef cw, ByRef ch, hwnd := "") {
+    if (hwnd = "")
+        WinGet, hwnd, ID, A
+    if (!hwnd)
+        return false
+    VarSetCapacity(rc, 16, 0)
+    DllCall("GetClientRect", "Ptr", hwnd, "Ptr", &rc)
+    cw := NumGet(rc, 8, "Int"), ch := NumGet(rc, 12, "Int")
+    VarSetCapacity(pt, 8, 0)
+    DllCall("ClientToScreen", "Ptr", hwnd, "Ptr", &pt)
+    cx := NumGet(pt, 0, "Int"), cy := NumGet(pt, 4, "Int")
+    return true
+}
+
+ColorNear(c, target, var) {
+    return Abs((c >> 16) - (target >> 16)) <= var
+        && Abs((c >> 8 & 255) - (target >> 8 & 255)) <= var
+        && Abs((c & 255) - (target & 255)) <= var
+}
+
+; Fraction (0-1) of the sampled block that matches the pad color
+PadScore() {
+    global padColor, padVar, padW, padH
+    if !PadPos(x, y)
+        return 0
+    hits := 0
+    Loop, %padH%
+    {
+        yy := y + A_Index - 1
+        Loop, %padW%
+        {
+            PixelGetColor, c, % x + A_Index - 1, %yy%, RGB
+            if ColorNear(c, padColor, padVar)
+                hits++
+        }
+    }
+    return hits / (padW * padH)
+}
+
+; Top-left screen pixel of the sampled block
+PadPos(ByRef px, ByRef py) {
+    global padFX, padFY
+    if !GetClient(cx, cy, cw, ch)
+        return false
+    px := cx + Round(cw * padFX), py := cy + Round(ch * padFY)
+    return true
+}
+
+; Fast screen grab of the number area (no OCR here)
+CaptureXP(px, py) {
+    global numOffFX, numOffFY, numFW, numFH
+    if !GetClient(cx, cy, cw, ch)
+        return 0
+    numW := Round(cw * numFW), numH := Round(ch * numFH)
+    x := px + Round(cw * numOffFX), y := py + Round(ch * numOffFY)
+    return Gdip_BitmapFromScreen(x "|" y "|" numW "|" numH)
+}
+
+; OCR a bitmap captured by CaptureXP. Frees the bitmap. Returns the number or ""
+ReadXPFromBitmap(pBitmap) {
+    global ocrLog, ocrDebug
+    if (!pBitmap) {
+        if (ocrDebug)
+            FileAppend, % A_Hour ":" A_Min ":" A_Sec " | no bitmap captured`n", %ocrLog%
+        return ""
+    }
+    numW := Gdip_GetImageWidth(pBitmap), numH := Gdip_GetImageHeight(pBitmap)
+
+    scale := Max(2, Round(120 / numH))
+    pad := 30
+    sw := numW * scale, sh := numH * scale
+    pBig := Gdip_CreateBitmap(sw + pad * 2, sh + pad * 2)
+    G := Gdip_GraphicsFromImage(pBig)
+    pBrush := Gdip_BrushCreateSolid(0xFFFFFFFF)
+    Gdip_FillRectangle(G, pBrush, 0, 0, sw + pad * 2, sh + pad * 2)
+    Gdip_DeleteBrush(pBrush)
+    Gdip_SetInterpolationMode(G, 7)
+    ; inverted grayscale: light text on dark -> dark text on light
+    matrix := "-0.48|-0.48|-0.48|0|0"
+            . "|-0.94|-0.94|-0.94|0|0"
+            . "|-0.18|-0.18|-0.18|0|0"
+            . "|0|0|0|1|0"
+            . "|1.3|1.3|1.3|0|1"
+    Gdip_DrawImage(G, pBitmap, pad, pad, sw, sh, 0, 0, numW, numH, matrix)
+    Gdip_DeleteGraphics(G)
+    Gdip_DisposeImage(pBitmap)
+
+    if (ocrDebug)
+        Gdip_SaveBitmapToFile(pBig, A_ScriptDir "\ocr_capture.png")
+    text := OCR(pBig, "eng")
+    Gdip_DisposeImage(pBig)
+
+    if (ocrDebug)
+        FileAppend, % A_Hour ":" A_Min ":" A_Sec " | " numW "x" numH " | raw [" text "]`n", %ocrLog%
+
+    text := RegExReplace(text, "[OoUuQD]", "0")
+    text := RegExReplace(text, "[lI|!\]\[]", "1")
+    text := RegExReplace(text, "[Zz]", "2")
+    text := RegExReplace(text, "[/\\]", "7")        ; 7 read as slash
+    text := RegExReplace(text, "[Ss]", "5")
+    text := RegExReplace(text, "[Bb]", "8")
+    text := RegExReplace(text, "[^0-9]")
+    if (StrLen(text) >= 4)
+        return SubStr(text, -3) + 0      ; last 4 digits
+    if (ocrDebug)
+        FileAppend, % A_Hour ":" A_Min ":" A_Sec " | bad length, cleaned [" text "]`n", %ocrLog%
+    return ""
+}
+
+
+; ===================== LABELS =====================
+ClearTip:
+    ToolTip
+return
+
+GdipExit:
+    if (pToken)
+        Gdip_Shutdown(pToken)
+ExitApp
+
+#Include <Vis2>
