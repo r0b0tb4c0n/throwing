@@ -146,7 +146,17 @@ RunCycle:
         ; ---- paw not seen yet: keep looking up to xpTimeout after the last press ----
         if (!pawFound)
         {
-            ; no paw this cycle: record it and keep going
+            ToolTip, Looking for paw`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
+            endLook := A_TickCount + xpTimeout
+            while (running && !pawFound && A_TickCount < endLook)
+                WaitWatch(A_TickCount + 100)
+        }
+        if (!running)
+            break
+
+        if (!pawFound)
+        {
+            ; still no paw after the full timeout: record it and keep going
             if (ocrDebug)
                 FileAppend, % A_Hour ":" A_Min ":" A_Sec " | paw NOT found, base=" baseScore " max=" maxScore " last=" PadScore() "`n", %ocrLog%
             lastXP := "not found"
@@ -171,12 +181,11 @@ RunCycle:
         cycle++
     }
     running := false
-    ToolTip
 return
 
 
 ; ===================== FUNCTIONS =====================
-StopAll() {
+StopAll(clearTip := true) {
     global running, pawBitmap
     running := false
     SetTimer, RunCycle, Off
@@ -184,7 +193,14 @@ StopAll() {
         Gdip_DisposeImage(pawBitmap)
         pawBitmap := 0
     }
-    ToolTip
+    if (clearTip)
+        ToolTip
+}
+
+; Same tooltip as the countdown, but the countdown line says Stopped
+ShowStopped() {
+    global presses, numPresses, cycles, lastXP
+    ToolTip, Next cycle: Stopped`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
 }
 
 ; Wait until endTick while checking for the paw. Grabs the number area the first
@@ -225,9 +241,8 @@ CheckXP(xp) {
     lastXP := (xp = "") ? "unreadable" : xp
     if (xp = "" || xp <= minXP)
     {
-        StopAll()
-        ToolTip, Stopped - paw XP = %lastXP% (need > %minXP%), 10, 10
-        SetTimer, ClearTip, -4000
+        StopAll(false)      ; keep the tooltip up
+        ShowStopped()
         return false
     }
     return true
@@ -358,10 +373,6 @@ CleanDigits(t) {
 }
 
 ; ===================== LABELS =====================
-ClearTip:
-    ToolTip
-return
-
 GdipExit:
     if (pToken)
         Gdip_Shutdown(pToken)
