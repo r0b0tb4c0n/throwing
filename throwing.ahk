@@ -20,16 +20,22 @@ initEndSec   := 59       ; first cycle: presses done by this second
 initCycleLen := 60       ; starting seconds per cycle (adjusted automatically)
 minXP        := 75       ; stop if XP is not greater than this
 
-; dynamic cycle length (XP = 10 per second since the last collection)
-targetXP    := 585       ; aim for this average (corrected for press 3/4 timing)
+; dynamic cycle length (XP per second since the last collection is measured below)
+targetXP    := 575       ; aim for this average (corrected for press 3/4 timing)
 capXP       := 600       ; at or above this the reading is capped (XP was lost)
-msPerXP     := 100       ; 10 XP per second
+initRate    := 9.40      ; starting XP/sec until enough good readings are collected
+msPerXP     := 1000 / initRate   ; ms per XP (updated automatically)
 gain        := 0.5       ; fraction of the error corrected per cycle
 deadband    := 3         ; ignore errors this small (XP)
 maxStep     := 500       ; most ms to change the cycle length per cycle
 capStep     := 500       ; ms to shorten the cycle after a capped reading
 minCycleLen := 55        ; seconds, lower limit
 maxCycleLen := 65        ; seconds, upper limit
+
+; measured XP rate (rolling window, outliers dropped)
+rateWindow  := 10        ; number of cycles kept
+rateTol     := 0.5       ; drop entries more than this far (XP/s) from the median
+minGood     := 5         ; good entries needed before msPerXP is adjusted
 
 ; paw pad detection (change-based, so the color can match the UI)
 prefsFile  := A_MyDocuments "\My Games\Fallout 76\Fallout76Prefs.ini"
@@ -52,8 +58,8 @@ numFH    := 0.024
 running     := false
 presses     := 0
 cycles      := 0
-lastXP      := "-"
-lastPresses := "-"
+lastXP      := 0
+lastPresses := 0
 pawFound    := false
 pawTick     := 0
 cycleXP     := ""
@@ -62,6 +68,9 @@ baseScore   := 0
 maxScore    := 0
 cycleMs     := Round(initCycleLen * 1000)
 effLen      := Round(cycleMs / 1000, 2)
+rateXP      := []        ; XP of each sample in the window
+rateMs      := []        ; ms between paws for each sample
+xpRateTxt   := initRate "/s (learning)"
 
 pToken := Gdip_Startup()
 if (!pToken)
@@ -106,6 +115,10 @@ RunCycle:
     lastPawTick  := 0
     lastPawDelay := ""                          ; ms from last cycle's start to its paw
     skipAdjust   := true                        ; first reading: time since last collection unknown
+    rateXP       := []
+    rateMs       := []
+    xpRateTxt    := "gathering"
+    msPerXP      := 1000 / initRate
 
     while (running)
     {
@@ -113,7 +126,7 @@ RunCycle:
         while (running && A_TickCount < target)
         {
             remaining := Round((target - A_TickCount) / 1000)
-            ToolTip, Next cycle in %remaining%s`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
+            ToolTip, Next cycle in %remaining%s`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s`nXP rate: %xpRateTxt%, 10, 10
             Sleep, 50
         }
         if (!running)
@@ -144,7 +157,7 @@ RunCycle:
             Sleep, %holdTime%
             Send, {Space up}
             presses++
-            ToolTip, Pressing now`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
+            ToolTip, Pressing now`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s`nXP rate: %xpRateTxt%, 10, 10
 
             if (A_Index < numPresses)
             {
@@ -158,7 +171,7 @@ RunCycle:
                 ; paw found in this gap: read it now and skip the remaining presses
                 if (running && pawFound)
                 {
-                    ToolTip, Paw found - reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
+                    ToolTip, Paw found - reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s`nXP rate: %xpRateTxt%, 10, 10
                     cycleXP := ReadXPFromBitmap(pawBitmap)
                     pawBitmap := 0
                     break
@@ -173,7 +186,7 @@ RunCycle:
         ; ---- paw not seen yet: keep looking up to xpTimeout after the last press ----
         if (!pawFound)
         {
-            ToolTip, Looking for paw`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
+            ToolTip, Looking for paw`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s`nXP rate: %xpRateTxt%, 10, 10
             endLook := A_TickCount + xpTimeout
             while (running && !pawFound && A_TickCount < endLook)
                 WaitWatch(A_TickCount + 100)
@@ -195,7 +208,7 @@ RunCycle:
             ; ---- paw found after the last press: OCR here ----
             if (pawBitmap)
             {
-                ToolTip, Reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
+                ToolTip, Reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s`nXP rate: %xpRateTxt%, 10, 10
                 cycleXP := ReadXPFromBitmap(pawBitmap)
                 pawBitmap := 0
             }
@@ -204,9 +217,14 @@ RunCycle:
                 return
 
             ; ---- adjust the cycle length from the XP reading ----
-            interval := lastPawTick ? Round((pawTick - lastPawTick) / 1000, 2) : "n/a"
+            interval := lastPawTick ? Round((pawTick - lastPawTick) / 1000, 2) : "gathering"
             pawDelay := pawTick - cycleStart
             counted  := (presses <= countPresses)
+
+            ; ---- measured XP rate: only clean, uncapped, back-to-back readings ----
+            if (counted && !skipAdjust && lastPawTick && cycleXP < capXP)
+                AddRateSample(cycleXP, pawTick - lastPawTick)
+
             adjXP := cycleXP
             shift := 0
             if (counted)
@@ -232,7 +250,7 @@ RunCycle:
                 }
             }
             if (ocrDebug)
-                FileAppend, % A_Hour ":" A_Min ":" A_Sec " | pawPress=" presses (counted ? "" : " (IGNORED)") " XP=" cycleXP " adjXP=" adjXP " pawDelay=" pawDelay " lastDelay=" lastPawDelay " sinceLastPaw=" interval "s shift=" shift " ms cycleLen=" effLen (skipAdjust ? " (no adjust)" : "") "`n", %ocrLog%
+                FileAppend, % A_Hour ":" A_Min ":" A_Sec " | pawPress=" presses (counted ? "" : " (IGNORED)") " XP=" cycleXP " adjXP=" adjXP " pawDelay=" pawDelay " lastDelay=" lastPawDelay " sinceLastPaw=" interval "s shift=" shift " ms cycleLen=" effLen (skipAdjust ? " (no adjust)" : "") " rate=" xpRateTxt " msPerXP=" Round(msPerXP, 1) "`n", %ocrLog%
             if (counted)
             {
                 skipAdjust   := false
@@ -275,8 +293,67 @@ StopAll(clearTip := true) {
 
 ; Same tooltip as the countdown, but the countdown line says Stopped
 ShowStopped() {
-    global presses, numPresses, cycles, lastXP, effLen, lastPresses
-    ToolTip, Next cycle: Stopped`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
+    global presses, numPresses, cycles, lastXP, effLen, lastPresses, xpRateTxt
+    ToolTip, Next cycle: Stopped`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nPresses last cycle: %lastPresses%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s`nXP rate: %xpRateTxt%, 10, 10
+}
+
+; Adds one cycle to the window, drops outliers, updates the rate and msPerXP
+AddRateSample(xp, ms) {
+    global rateXP, rateMs, rateWindow, xpRateTxt, msPerXP, rateTol, minGood
+    if (ms <= 0)
+        return
+    rateXP.Push(xp)
+    rateMs.Push(ms)
+    while (rateXP.Length() > rateWindow)
+    {
+        rateXP.RemoveAt(1)
+        rateMs.RemoveAt(1)
+    }
+
+    n := rateXP.Length()
+    rates := []
+    Loop, %n%
+        rates.Push(rateXP[A_Index] / (rateMs[A_Index] / 1000))
+
+    ; with 3+ entries, keep only the ones near the median
+    med := (n >= 3) ? Median(rates) : ""
+    totXP := 0, totMs := 0, good := 0
+    Loop, %n%
+    {
+        if (med = "" || Abs(rates[A_Index] - med) <= rateTol)
+        {
+            totXP += rateXP[A_Index]
+            totMs += rateMs[A_Index]
+            good++
+        }
+    }
+    if (totMs <= 0)
+        return
+    rate := totXP / (totMs / 1000)
+
+    if (good >= minGood)
+    {
+        msPerXP := 1000 / rate
+        status := ""
+    }
+    else
+        status := " (learning)"
+
+    xpRateTxt := Format("{:.2f}", rate) "/s" status
+}
+
+; Median of an array of numbers
+Median(arr) {
+    s := ""
+    for i, v in arr
+        s .= v "`n"
+    s := RTrim(s, "`n")
+    Sort, s, N
+    vals := StrSplit(s, "`n")
+    n := vals.Length()
+    if (n & 1)
+        return vals[(n + 1) // 2]
+    return (vals[n // 2] + vals[n // 2 + 1]) / 2
 }
 
 ; Wait until endTick while checking for the paw. Grabs the number area the first
