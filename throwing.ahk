@@ -102,11 +102,12 @@ RunCycle:
         cycleXP   := ""
         pawBitmap := 0
         baseScore := PadScore()
-        if (ocrDebug)
+        if (ocrDebug) {
             t := A_TickCount
             s := PadScore()
             FileAppend, % A_Hour ":" A_Min ":" A_Sec " | scan ms: " (A_TickCount - t) "`n", %ocrLog%
-
+        }
+        
         ; ---- presses, watching for the paw between them ----
         Loop, %numPresses%
         {
@@ -145,34 +146,24 @@ RunCycle:
         ; ---- paw not seen yet: keep looking up to xpTimeout after the last press ----
         if (!pawFound)
         {
-            ToolTip, Looking for paw`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
-            endLook := A_TickCount + xpTimeout
-            while (running && !pawFound && A_TickCount < endLook)
-                WaitWatch(A_TickCount + 100)
-        }
-        if (!running)
-            break
-
-        if (!pawFound)
-        {
+            ; no paw this cycle: record it and keep going
             if (ocrDebug)
-                FileAppend, % A_Hour ":" A_Min ":" A_Sec " | paw NOT found, base=" baseScore " last=" PadScore() "`n", %ocrLog%
-            StopAll()
-            ToolTip, Stopped - paw not found this cycle, 10, 10
-            SetTimer, ClearTip, -4000
-            return
+                FileAppend, % A_Hour ":" A_Min ":" A_Sec " | paw NOT found, base=" baseScore " max=" maxScore " last=" PadScore() "`n", %ocrLog%
+            lastXP := "not found"
         }
-
-        ; ---- paw found after the last press: OCR here ----
-        if (pawBitmap)
+        else
         {
-            ToolTip, Reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
-            cycleXP := ReadXPFromBitmap(pawBitmap)
-            pawBitmap := 0
-        }
+            ; ---- paw found after the last press: OCR here ----
+            if (pawBitmap)
+            {
+                ToolTip, Reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
+                cycleXP := ReadXPFromBitmap(pawBitmap)
+                pawBitmap := 0
+            }
 
-        if (!CheckXP(cycleXP))
-            return
+            if (!CheckXP(cycleXP))
+                return
+        }
 
         ; ---- cycle done ----
         cycles++
