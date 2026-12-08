@@ -8,17 +8,31 @@ CoordMode, ToolTip, Screen
 DllCall("SetThreadDpiAwarenessContext", "ptr", -3, "ptr")
 
 ; ===== CONFIG =====
-numPresses := 4
-minGap     := 750       ; ms
-maxGap     := 1250      ; ms
-holdTime   := 50        ; ms Space is held
-endSecond  := 58        ; presses done by this second of the cycle
-cycleLen   := 59        ; seconds per cycle
-minXP      := 75        ; stop if XP is not greater than this
+ocrDebug := false        ; true = write ocr_debug.txt and ocr_capture.png
+ocrLog   := A_ScriptDir "\ocr_debug.txt"
+
+numPresses   := 4
+minGap       := 750      ; ms
+maxGap       := 1250     ; ms
+holdTime     := 50       ; ms Space is held
+initEndSec   := 58.5     ; first cycle: presses done by this second
+initCycleLen := 59       ; starting seconds per cycle (adjusted automatically)
+minXP        := 75       ; stop if XP is not greater than this
+
+; dynamic cycle length (XP = 10 per second since the last collection)
+targetXP    := 580       ; aim for this average (corrected for press 3/4 timing)
+capXP       := 600       ; at or above this the reading is capped (XP was lost)
+msPerXP     := 100       ; 10 XP per second
+gain        := 0.5       ; fraction of the error corrected per cycle
+deadband    := 3         ; ignore errors this small (XP)
+maxStep     := 500       ; most ms to change the cycle length per cycle
+capStep     := 500       ; ms to shorten the cycle after a capped reading
+minCycleLen := 55        ; seconds, lower limit
+maxCycleLen := 59.8      ; seconds, upper limit
 
 ; paw pad detection (change-based, so the color can match the UI)
-prefsFile  := A_MyDocuments "\My Games\Fallout 76\Fallout76Prefs.ini"   ; change "game" to the real folder name
-padColor   := LoadPadColor(prefsFile, 0xF7F2B8)          ; fallback to default if the file/keys are missing
+prefsFile  := A_MyDocuments "\My Games\Fallout 76\Fallout76Prefs.ini"
+padColor   := LoadPadColor(prefsFile, 0xF7F2B8)          ; fallback if the file/keys are missing
 padVar     := 50
 padW       := 13        ; sampled block, kept inside the 17x7 pad
 padH       := 5
@@ -32,9 +46,6 @@ numOffFX := 0.047
 numOffFY := -0.0132
 numFW    := 0.029
 numFH    := 0.024
-
-ocrDebug := false        ; true = write ocr_debug.txt and ocr_capture.png
-ocrLog   := A_ScriptDir "\ocr_debug.txt"
 ; ==================
 
 running   := false
@@ -42,10 +53,13 @@ presses   := 0
 cycles    := 0
 lastXP    := "n/a"
 pawFound  := false
+pawTick   := 0
 cycleXP   := ""
 pawBitmap := 0
 baseScore := 0
-maxScore := 0
+maxScore  := 0
+cycleMs   := Round(initCycleLen * 1000)
+effLen    := Round(cycleMs / 1000, 2)
 
 pToken := Gdip_Startup()
 if (!pToken)
@@ -80,35 +94,45 @@ return
 
 ; ===================== MAIN LOOP =====================
 RunCycle:
-    worstCase := (numPresses - 1) * maxGap + holdTime
-    startOffset := endSecond * 1000 - worstCase
-    scriptStart := A_TickCount
-    cycle := 0
+    worstCase    := (numPresses - 1) * maxGap + holdTime
+    startOffset  := Max(0, Round(initEndSec * 1000) - worstCase)
+    cycleMs      := Round(initCycleLen * 1000)
+    minCycleMs   := Round(minCycleLen * 1000)
+    maxCycleMs   := Round(maxCycleLen * 1000)
+    effLen       := Round(cycleMs / 1000, 2)
+    target       := A_TickCount + startOffset   ; first cycle's start
+    lastPawTick  := 0
+    lastPawDelay := ""                          ; ms from last cycle's start to its paw
+    skipAdjust   := true                        ; first reading: time since last collection unknown
 
     while (running)
     {
-        target := scriptStart + (cycle * cycleLen * 1000) + startOffset
-
         ; ---- countdown ----
         while (running && A_TickCount < target)
         {
             remaining := Round((target - A_TickCount) / 1000)
-            ToolTip, Next cycle in %remaining%s`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
+            ToolTip, Next cycle in %remaining%s`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
             Sleep, 50
         }
         if (!running)
             break
 
+        cycleStart := target          ; scheduled start of this cycle
+
         pawFound  := false
+        pawTick   := 0
         cycleXP   := ""
         pawBitmap := 0
-        baseScore := PadScore()
-        if (ocrDebug) {
+        maxScore  := 0
+        if (ocrDebug)
+        {
             t := A_TickCount
-            s := PadScore()
+            baseScore := PadScore()
             FileAppend, % A_Hour ":" A_Min ":" A_Sec " | scan ms: " (A_TickCount - t) "`n", %ocrLog%
         }
-        
+        else
+            baseScore := PadScore()
+
         ; ---- presses, watching for the paw between them ----
         Loop, %numPresses%
         {
@@ -118,7 +142,7 @@ RunCycle:
             Sleep, %holdTime%
             Send, {Space up}
             presses++
-            ToolTip, Pressing now`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
+            ToolTip, Pressing now`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
 
             if (A_Index < numPresses)
             {
@@ -132,7 +156,7 @@ RunCycle:
                 ; paw found in this gap: read it now and skip the remaining presses
                 if (running && pawFound)
                 {
-                    ToolTip, Paw found - reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
+                    ToolTip, Paw found - reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
                     cycleXP := ReadXPFromBitmap(pawBitmap)
                     pawBitmap := 0
                     break
@@ -147,7 +171,7 @@ RunCycle:
         ; ---- paw not seen yet: keep looking up to xpTimeout after the last press ----
         if (!pawFound)
         {
-            ToolTip, Looking for paw`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
+            ToolTip, Looking for paw`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
             endLook := A_TickCount + xpTimeout
             while (running && !pawFound && A_TickCount < endLook)
                 WaitWatch(A_TickCount + 100)
@@ -160,26 +184,60 @@ RunCycle:
             ; still no paw after the full timeout: record it and keep going
             if (ocrDebug)
                 FileAppend, % A_Hour ":" A_Min ":" A_Sec " | paw NOT found, base=" baseScore " max=" maxScore " last=" PadScore() "`n", %ocrLog%
-            lastXP := "not found"
+            lastXP       := "not found"
+            skipAdjust   := true      ; next interval is uncertain
+            lastPawDelay := ""
         }
         else
         {
             ; ---- paw found after the last press: OCR here ----
             if (pawBitmap)
             {
-                ToolTip, Reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
+                ToolTip, Reading XP`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
                 cycleXP := ReadXPFromBitmap(pawBitmap)
                 pawBitmap := 0
             }
 
             if (!CheckXP(cycleXP))
                 return
+
+            ; ---- adjust the cycle length from the XP reading ----
+            interval := lastPawTick ? Round((pawTick - lastPawTick) / 1000, 2) : "n/a"
+            pawDelay := pawTick - cycleStart
+            ; remove the press 3/4 (and random gap) difference between this paw and the last
+            adjXP := cycleXP
+            if (lastPawDelay != "")
+                adjXP := cycleXP - Round((pawDelay - lastPawDelay) / msPerXP)
+            shift := 0
+            if (!skipAdjust)
+            {
+                if (cycleXP >= capXP)
+                    shift := -capStep                       ; capped: real time unknown, shorten
+                else
+                {
+                    err := targetXP - adjXP
+                    if (Abs(err) > deadband)
+                        shift := Min(maxStep, Max(-maxStep, Round(err * msPerXP * gain)))
+                }
+                if (shift != 0)
+                {
+                    cycleMs := Min(maxCycleMs, Max(minCycleMs, cycleMs + shift))
+                    effLen  := Round(cycleMs / 1000, 2)
+                }
+            }
+            if (ocrDebug)
+                FileAppend, % A_Hour ":" A_Min ":" A_Sec " | pawPress=" presses " XP=" cycleXP " adjXP=" adjXP " pawDelay=" pawDelay " lastDelay=" lastPawDelay " sinceLastPaw=" interval "s shift=" shift " ms cycleLen=" effLen (skipAdjust ? " (no adjust)" : "") "`n", %ocrLog%
+            skipAdjust   := false
+            lastPawTick  := pawTick
+            lastPawDelay := pawDelay
         }
 
-        ; ---- cycle done ----
+        ; ---- cycle done: schedule the next one from this one's start ----
         cycles++
         presses := 0
-        cycle++
+        target += cycleMs
+        if (target < A_TickCount)
+            target := A_TickCount
     }
     running := false
 return
@@ -200,14 +258,14 @@ StopAll(clearTip := true) {
 
 ; Same tooltip as the countdown, but the countdown line says Stopped
 ShowStopped() {
-    global presses, numPresses, cycles, lastXP
-    ToolTip, Next cycle: Stopped`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%, 10, 10
+    global presses, numPresses, cycles, lastXP, effLen
+    ToolTip, Next cycle: Stopped`nPresses this cycle: %presses%/%numPresses%`nCycles completed: %cycles%`nXP from last cycle: %lastXP%`nCycle length: %effLen%s, 10, 10
 }
 
 ; Wait until endTick while checking for the paw. Grabs the number area the first
 ; time the paw shows up and returns right away (the caller does the OCR).
 WaitWatch(endTick) {
-    global running, pawFound, pawBitmap, ocrLog, ocrDebug, baseScore, jumpNeeded, maxScore
+    global running, pawFound, pawTick, pawBitmap, ocrLog, ocrDebug, baseScore, jumpNeeded, maxScore, presses
     while (running && A_TickCount < endTick)
     {
         if (!pawFound)
@@ -217,11 +275,12 @@ WaitWatch(endTick) {
                 maxScore := score
             if (score >= baseScore + jumpNeeded || score >= 0.6)
             {
+                pawTick := A_TickCount
                 PadPos(px, py)
                 pawBitmap := CaptureXP(px, py)
                 pawFound := true
                 if (ocrDebug)
-                    FileAppend, % A_Hour ":" A_Min ":" A_Sec " | paw found at " px "," py " | base=" baseScore " score=" score " max=" maxScore "`n", %ocrLog%
+                    FileAppend, % A_Hour ":" A_Min ":" A_Sec " | paw found on press " presses " at " px "," py " | base=" baseScore " score=" score " max=" maxScore "`n", %ocrLog%
                 return
             }
         }
