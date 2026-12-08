@@ -17,7 +17,8 @@ cycleLen   := 59        ; seconds per cycle
 minXP      := 75        ; stop if XP is not greater than this
 
 ; paw pad detection (change-based, so the color can match the UI)
-padColor   := 0xF7F2B7
+prefsFile  := A_MyDocuments "\My Games\Fallout 76\Fallout76Prefs.ini"   ; change "game" to the real folder name
+padColor   := LoadPadColor(prefsFile, 0xF7F2B8)          ; fallback to default if the file/keys are missing
 padVar     := 50
 padW       := 13        ; sampled block, kept inside the 17x7 pad
 padH       := 5
@@ -370,6 +371,32 @@ CleanDigits(t) {
     t := RegExReplace(t, "[Ss]", "5")
     t := RegExReplace(t, "[Bb]", "8")
     return RegExReplace(t, "[^0-9]")
+}
+
+; Builds the pad color from the game's EasyRead text color (fractions of 255).
+; Returns the fallback if the file or any of the keys can't be read.
+LoadPadColor(file, fallback) {
+    global ocrDebug, ocrLog
+    FileRead, txt, %file%
+    if (ErrorLevel) {
+        if (ocrDebug)
+            FileAppend, % A_Hour ":" A_Min ":" A_Sec " | prefs not found: " file "`n", %ocrLog%
+        return fallback
+    }
+    if !(RegExMatch(txt, "im)^\s*fEasyReadTextColorR\s*=\s*([\d.]+)", r)
+      && RegExMatch(txt, "im)^\s*fEasyReadTextColorUniqueG\s*=\s*([\d.]+)", g)
+      && RegExMatch(txt, "im)^\s*fEasyReadTextColorB\s*=\s*([\d.]+)", b)) {
+        if (ocrDebug)
+            FileAppend, % A_Hour ":" A_Min ":" A_Sec " | EasyRead color keys missing, using fallback`n", %ocrLog%
+        return fallback
+    }
+    rr := Min(255, Max(0, Round(r1 * 255)))
+    gg := Min(255, Max(0, Round(g1 * 255)))
+    bb := Min(255, Max(0, Round(b1 * 255)))
+    color := (rr << 16) | (gg << 8) | bb
+    if (ocrDebug)
+        FileAppend, % A_Hour ":" A_Min ":" A_Sec " | padColor from prefs: " Format("0x{:06X}", color) "`n", %ocrLog%
+    return color
 }
 
 ; ===================== LABELS =====================
