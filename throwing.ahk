@@ -12,13 +12,14 @@ ocrDebug := false        ; true = write ocr_debug.txt and ocr_capture.png
 ocrLog   := A_ScriptDir "\ocr_debug.txt"
 
 numPresses   := 5
-countPresses := 4        ; presses that count toward timing; a paw on a later press is read but ignored for adjusting
+countPresses := 4        ; presses that count toward cycle-length adjustment (the XP rate uses all presses)
 minGap       := 750      ; ms
 maxGap       := 1250     ; ms
 holdTime     := 50       ; ms Space is held
 initEndSec   := 59       ; first cycle: presses done by this second
 initCycleLen := 60       ; starting seconds per cycle (adjusted automatically)
-minXP        := 75       ; stop if XP is not greater than this
+minXP        := 75       ; a reading at or below this counts as a low hit
+maxLowHits   := 3        ; stop after this many low/unreadable readings in a row
 
 ; dynamic cycle length (XP per second since the last collection is measured below)
 targetXP    := 575       ; aim for this average (corrected for press 3/4 timing)
@@ -60,6 +61,7 @@ presses     := 0
 cycles      := 0
 lastXP      := 0
 lastPresses := 0
+lowHits     := 0
 pawFound    := false
 pawTick     := 0
 cycleXP     := ""
@@ -117,8 +119,10 @@ RunCycle:
     skipAdjust   := true                        ; first reading: time since last collection unknown
     rateXP       := []
     rateMs       := []
-    xpRateTxt    := "gathering"
+    xpRateTxt    := initRate "/s (learning)"
     msPerXP      := 1000 / initRate
+    rateRef      := false                       ; true when the last paw (collection) was seen
+    lowHits      := 0
 
     while (running)
     {
@@ -202,6 +206,7 @@ RunCycle:
             lastXP       := "not found"
             skipAdjust   := true      ; next interval is uncertain
             lastPawDelay := ""
+            rateRef      := false     ; collection time unknown, next interval can't be measured
         }
         else
         {
@@ -213,57 +218,72 @@ RunCycle:
                 pawBitmap := 0
             }
 
-            if (!CheckXP(cycleXP))
+            xpState := CheckXP(cycleXP)
+            if (xpState < 0)
                 return
 
-            ; ---- adjust the cycle length from the XP reading ----
-            interval := lastPawTick ? Round((pawTick - lastPawTick) / 1000, 2) : "gathering"
-            pawDelay := pawTick - cycleStart
-            counted  := (presses <= countPresses)
-
-            ; ---- measured XP rate: only clean, uncapped, back-to-back readings ----
-            if (counted && !skipAdjust && lastPawTick && cycleXP < capXP)
-                AddRateSample(cycleXP, pawTick - lastPawTick)
-
-            adjXP := cycleXP
-            shift := 0
-            if (counted)
+            if (xpState = 0)
             {
-                ; remove the press 3/4 (and random gap) difference between this paw and the last
-                if (lastPawDelay != "")
-                    adjXP := cycleXP - Round((pawDelay - lastPawDelay) / msPerXP)
-                if (!skipAdjust)
-                {
-                    if (cycleXP >= capXP)
-                        shift := -capStep                       ; capped: real time unknown, shorten
-                    else
-                    {
-                        err := targetXP - adjXP
-                        if (Abs(err) > deadband)
-                            shift := Min(maxStep, Max(-maxStep, Round(err * msPerXP * gain)))
-                    }
-                    if (shift != 0)
-                    {
-                        cycleMs := Min(maxCycleMs, Max(minCycleMs, cycleMs + shift))
-                        effLen  := Round(cycleMs / 1000, 2)
-                    }
-                }
-            }
-            if (ocrDebug)
-                FileAppend, % A_Hour ":" A_Min ":" A_Sec " | pawPress=" presses (counted ? "" : " (IGNORED)") " XP=" cycleXP " adjXP=" adjXP " pawDelay=" pawDelay " lastDelay=" lastPawDelay " sinceLastPaw=" interval "s shift=" shift " ms cycleLen=" effLen (skipAdjust ? " (no adjust)" : "") " rate=" xpRateTxt " msPerXP=" Round(msPerXP, 1) "`n", %ocrLog%
-            if (counted)
-            {
-                skipAdjust   := false
-                lastPawDelay := pawDelay
+                ; low/unreadable reading: keep running, but don't use it for timing or the rate
+                if (ocrDebug)
+                    FileAppend, % A_Hour ":" A_Min ":" A_Sec " | low/unreadable XP=" cycleXP " hit " lowHits "/" maxLowHits "`n", %ocrLog%
+                skipAdjust   := true
+                lastPawDelay := ""
+                rateRef      := false
+                lastPawTick  := pawTick
             }
             else
             {
-                ; a press-5 paw is off-pattern: the next cycle's interval is measured from it,
-                ; so don't use that reading either
-                skipAdjust   := true
-                lastPawDelay := ""
+                ; ---- adjust the cycle length from the XP reading ----
+                interval := lastPawTick ? Round((pawTick - lastPawTick) / 1000, 2) : "n/a"
+                pawDelay := pawTick - cycleStart
+                counted  := (presses <= countPresses)
+
+                ; ---- measured XP rate: any paw (press 1-5) measured from a seen paw, uncapped ----
+                if (rateRef && lastPawTick && cycleXP < capXP)
+                    AddRateSample(cycleXP, pawTick - lastPawTick)
+
+                adjXP := cycleXP
+                shift := 0
+                if (counted)
+                {
+                    ; remove the press 3/4 (and random gap) difference between this paw and the last
+                    if (lastPawDelay != "")
+                        adjXP := cycleXP - Round((pawDelay - lastPawDelay) / msPerXP)
+                    if (!skipAdjust)
+                    {
+                        if (cycleXP >= capXP)
+                            shift := -capStep                       ; capped: real time unknown, shorten
+                        else
+                        {
+                            err := targetXP - adjXP
+                            if (Abs(err) > deadband)
+                                shift := Min(maxStep, Max(-maxStep, Round(err * msPerXP * gain)))
+                        }
+                        if (shift != 0)
+                        {
+                            cycleMs := Min(maxCycleMs, Max(minCycleMs, cycleMs + shift))
+                            effLen  := Round(cycleMs / 1000, 2)
+                        }
+                    }
+                }
+                if (ocrDebug)
+                    FileAppend, % A_Hour ":" A_Min ":" A_Sec " | pawPress=" presses (counted ? "" : " (IGNORED)") " XP=" cycleXP " adjXP=" adjXP " pawDelay=" pawDelay " lastDelay=" lastPawDelay " sinceLastPaw=" interval "s shift=" shift " ms cycleLen=" effLen (skipAdjust ? " (no adjust)" : "") " rate=" xpRateTxt " msPerXP=" Round(msPerXP, 1) "`n", %ocrLog%
+                if (counted)
+                {
+                    skipAdjust   := false
+                    lastPawDelay := pawDelay
+                }
+                else
+                {
+                    ; a press-5 paw is off-pattern: the next cycle's interval is measured from it,
+                    ; so don't use that reading either
+                    skipAdjust   := true
+                    lastPawDelay := ""
+                }
+                rateRef := true
+                lastPawTick := pawTick
             }
-            lastPawTick := pawTick
         }
 
         ; ---- cycle done: schedule the next one from this one's start ----
@@ -389,17 +409,24 @@ WaitUntil(targetTick) {
         Sleep, 10
 }
 
-; Saves the reading and stops if it's unreadable or too low
+; Saves the reading. Returns 1 = good, 0 = low/unreadable (keep going), -1 = stop
 CheckXP(xp) {
-    global minXP, lastXP
-    lastXP := (xp = "") ? "unreadable" : xp
+    global minXP, lastXP, lowHits, maxLowHits
     if (xp = "" || xp <= minXP)
     {
-        StopAll(false)      ; keep the tooltip up
-        ShowStopped()
-        return false
+        lowHits++
+        lastXP := ((xp = "") ? "unreadable" : xp) " (low " lowHits "/" maxLowHits ")"
+        if (lowHits >= maxLowHits)
+        {
+            StopAll(false)      ; keep the tooltip up
+            ShowStopped()
+            return -1
+        }
+        return 0
     }
-    return true
+    lowHits := 0                ; good reading resets the count
+    lastXP := xp
+    return 1
 }
 
 GetClient(ByRef cx, ByRef cy, ByRef cw, ByRef ch, hwnd := "") {
